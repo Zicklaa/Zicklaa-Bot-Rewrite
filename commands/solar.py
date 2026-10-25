@@ -19,48 +19,61 @@ PORT = 502
 
 
 def decode_int16(val: int) -> int:
-    """Vorzeichenbehafteter 16-Bit Wert (für Netz- und Batterierichtung)."""
+    """Vorzeichenbehafteter 16-Bit Wert."""
     return struct.unpack("h", struct.pack("H", val))[0]
 
 
+def decode_int32(lo: int, hi: int) -> int:
+    """Vorzeichenbehafteter 32-Bit Wert (Sungrow: unteres Wort zuerst)."""
+    return struct.unpack("i", struct.pack("HH", lo, hi))[0]
+
+
 def fetch_sungrow_data() -> dict | None:
-    """Synchroner Modbus-Call zur WiNet-S mit korrigierter Tagesverbrauchs-Formel."""
+    """Synchroner Modbus-Call zur WiNet-S.
+
+    Registeradressen 0-basiert wie bei pymodbus, Belegung nach mkaiser/Sungrow-SHx-Inverter-Modbus-Home-Assistant
+    (dieselbe wie in Home Assistant, ~/Docker/homeassistant/config/modbus.yaml).
+    """
     client = ModbusTcpClient(IP_ADDRESS, port=PORT, timeout=3)
     if not client.connect():
         return None
 
     try:
-        res = client.read_input_registers(address=13000, count=45)
-        if res.isError():
+        res = client.read_input_registers(address=13000, count=50)
+        dc = client.read_input_registers(address=5016, count=2)
+        if res.isError() or dc.isError():
             return None
 
         r = res.registers
 
-        # Saubere Tageswerte (in kWh)
-        pv_daily = r[1] / 10.0               # Reg 13001: PV Ertrag Heute
-        grid_import_daily = r[15] / 10.0     # Reg 13015: Netzbezug Heute
-        grid_export_daily = r[16] / 10.0     # Reg 13016: Einspeisung Heute (Tageswert!)
-        bat_charge_daily = r[26] / 10.0      # Reg 13026: Akku Geladen Heute
-        bat_discharge_daily = r[29] / 10.0   # Reg 13029: Akku Entladen Heute
+        # Tageswerte (in kWh)
+        pv_daily = r[1] / 10.0               # 13001: PV-Ertrag heute
+        bat_discharge_daily = r[25] / 10.0   # 13025: Akku entladen heute
+        grid_import_daily = r[35] / 10.0     # 13035: Netzbezug heute
+        bat_charge_daily = r[39] / 10.0      # 13039: Akku geladen heute
+        grid_export_daily = r[44] / 10.0     # 13044: Einspeisung heute
 
-        # Korrekter Tages-Hausverbrauch (PV + Bezug + Akku-Entladung - Einspeisung - Akku-Ladung)
+        # Tages-Hausverbrauch (PV + Bezug + Akku-Entladung - Einspeisung - Akku-Ladung)
         calculated_house_daily = pv_daily + grid_import_daily + bat_discharge_daily - grid_export_daily - bat_charge_daily
         house_daily = round(max(0.0, calculated_house_daily), 1)
 
+        # 13021 liefert nur den Betrag; die Richtung steht im Betriebszustand 13000 (Bit 1 = laden, Bit 2 = entladen)
+        battery_power = r[21] if not r[0] & 0b100 else -r[21]
+
         return {
-            "pv_power_w": r[33],                    # Reg 13033
-            "pv_daily_kwh": pv_daily,               # Reg 13001
-            "house_power_w": r[7],                  # Reg 13007
-            "house_daily_kwh": house_daily,         # Korrigierter Tagesverbrauch
-            "grid_power_w": decode_int16(r[9]),     # Reg 13009
-            "grid_import_daily_kwh": grid_import_daily, # Reg 13015
-            "grid_export_daily_kwh": grid_export_daily, # Reg 13016
-            "battery_soc": r[22] / 10.0,            # Reg 13022
-            "battery_soh": r[23] / 10.0,            # Reg 13023
-            "battery_temp": r[24] / 10.0,           # Reg 13024
-            "battery_power_w": decode_int16(r[25]), # Reg 13025
-            "bat_charge_daily_kwh": bat_charge_daily,   # Reg 13026
-            "bat_discharge_daily_kwh": bat_discharge_daily # Reg 13029
+            "pv_power_w": dc.registers[0] | (dc.registers[1] << 16),  # 5016/5017: DC-Leistung der Module
+            "pv_daily_kwh": pv_daily,
+            "house_power_w": decode_int32(r[7], r[8]),     # 13007: Hausverbrauch
+            "house_daily_kwh": house_daily,
+            "grid_power_w": decode_int32(r[9], r[10]),     # 13009: + Einspeisung, - Netzbezug
+            "grid_import_daily_kwh": grid_import_daily,
+            "grid_export_daily_kwh": grid_export_daily,
+            "battery_soc": r[22] / 10.0,                   # 13022
+            "battery_soh": r[23] / 10.0,                   # 13023
+            "battery_temp": decode_int16(r[24]) / 10.0,    # 13024
+            "battery_power_w": battery_power,              # + laden, - entladen
+            "bat_charge_daily_kwh": bat_charge_daily,
+            "bat_discharge_daily_kwh": bat_discharge_daily,
         }
     except Exception as e:
         logger.error(f"Fehler beim Lesen der Modbus-Daten: {e}")
