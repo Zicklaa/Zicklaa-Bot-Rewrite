@@ -170,10 +170,11 @@ class HivemindModel:
         return any(ids[i : i + n] in self.bloom for i in range(len(ids) - n + 1))
 
     def _text(self, ids: list[int]) -> str:
+        # Vor der Suche nach fehlenden Wörtern leeren, sonst fehlen danach die schon gecachten
+        if len(self._words) > 200_000:
+            self._words.clear()
         missing = [i for i in set(ids) if i not in self._words]
         if missing:
-            if len(self._words) > 200_000:
-                self._words.clear()
             placeholders = ",".join("?" * len(missing))
             self._words.update(self.db.execute(f"SELECT id, word FROM vocab WHERE id IN ({placeholders})", missing))
         return " ".join(self._words[i] for i in ids)
